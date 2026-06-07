@@ -1,0 +1,124 @@
+import mysql.connector
+import time
+
+# Konfigurasi Koneksi Database
+config_master  = {"host": "localhost", "port": 3306, "user": "root", "password": "rootpassword", "database": "replikasi_db"}
+config_slave_1 = {"host": "localhost", "port": 3307, "user": "root", "password": "rootpassword", "database": "replikasi_db"}
+config_slave_2 = {"host": "localhost", "port": 3308, "user": "root", "password": "rootpassword", "database": "replikasi_db"}
+
+def inisialisasi_tabel_di_semua_db():
+    """Memastikan tabel produk ada di Master, Slave 1, dan Slave 2 sebelum pengujian"""
+    print("--- [PRE-CHECK] Sinkronisasi Skema Tabel di Semua Database ---")
+    semua_config = [("Master", config_master), ("Slave 1", config_slave_1), ("Slave 2", config_slave_2)]
+    
+    query_buat_tabel = """
+    CREATE TABLE IF NOT EXISTS produk (
+        id INT PRIMARY KEY,
+        nama_produk VARCHAR(100),
+        stok INT,
+        version INT DEFAULT 1
+    );
+    """
+    
+    for nama, config in semua_config:
+        try:
+            conn = mysql.connector.connect(**config)
+            cursor = conn.cursor()
+            cursor.execute(query_buat_tabel)
+            conn.commit()
+            cursor.close()
+            conn.close()
+            print(f"✅ Tabel 'produk' siap di {nama}")
+        except Exception as e:
+            print(f"❌ Gagal koneksi/inisialisasi ke {nama}: {e}")
+            print("💡 Pastikan 'docker-compose up -d' sudah berjalan sempurna.")
+
+def dapatkan_versi_data(db_config):
+    """Mengambil versi data terkini dari database terkait"""
+    try:
+        conn = mysql.connector.connect(**db_config)
+        cursor = conn.cursor()
+        cursor.execute("SELECT version FROM produk WHERE id = 1")
+        res = cursor.fetchone()
+        cursor.close()
+        conn.close()
+        return res[0] if res else 0
+    except:
+        return -1 # Database offline/error
+
+def simulasikan_update_dan_replikasi():
+    # Setup data awal di semua database agar sinkron di versi 1
+    for config in [config_master, config_slave_1, config_slave_2]:
+        conn = mysql.connector.connect(**config)
+        cursor = conn.cursor()
+        cursor.execute("INSERT INTO produk (id, nama_produk, stok, version) VALUES (1, 'Laptop Asus', 10, 1) ON DUPLICATE KEY UPDATE stok=10, version=1")
+        conn.commit()
+        cursor.close()
+        conn.close()
+
+    print("\n--- [PROSES] User mengupdate stok di Master ---")
+    # 1. Update data di Master (Misal versi naik jadi v2)
+    conn = mysql.connector.connect(**config_master)
+    cursor = conn.cursor()
+    cursor.execute("UPDATE produk SET stok = 5, version = 2 WHERE id = 1")
+    conn.commit()
+    cursor.close()
+    conn.close()
+    print("Master : Stok diupdate menjadi 5 (Version: 2)")
+
+    # 2. Replikasi Instan ke Slave 1
+    conn = mysql.connector.connect(**config_slave_1)
+    cursor = conn.cursor()
+    cursor.execute("UPDATE produk SET stok = 5, version = 2 WHERE id = 1")
+    conn.commit()
+    cursor.close()
+    conn.close()
+    print("Slave 1: Replikasi Berhasil (Version: 2) -> FRESH")
+
+    # 3. Replikasi DELAY ke Slave 2 (Sengaja tidak di-update untuk menyimulasikan stale data)
+    print("Slave 2: Menghadapi Latensi Jaringan... (Masih Version: 1) -> STALE")
+
+def consistency_aware_read(request_id):
+    print(f"\n[Request #{request_id}] Membaca data produk...")
+    
+    # Ambil metadata dari master sebagai acuan data ter-update
+    versi_master = dapatkan_versi_data(config_master)
+    
+    # Ambil state dari slave
+    versi_slave_1 = dapatkan_versi_data(config_slave_1)
+    versi_slave_2 = dapatkan_versi_data(config_slave_2)
+    
+    print(f"Metrik Cek -> Master: v{versi_master} | Slave 1: v{versi_slave_1} | Slave 2: v{versi_slave_2}")
+
+    # SIMULASI LOGIKA LOAD BALANCER
+    # Anggap secara antrean (Round Robin), giliran membaca jatuh ke Slave 2
+    target_slave = "Slave 2"
+    versi_target = versi_slave_2
+    config_target = config_slave_2
+    
+    # KUNCI JURNAL: Cek Data Freshness & Synchronization State
+    if versi_target < versi_master:
+        print(f"⚠️ [PERINGATAN] {target_slave} terdeteksi STALE (Ketinggalan data)!")
+        print("-> Mengalihkan rute otomatis ke Slave 1 yang KONSISTEN.")
+        config_target = config_slave_1
+        target_slave = "Slave 1"
+
+    # Eksekusi Pembacaan Data Aman
+    conn = mysql.connector.connect(**config_target)
+    cursor = conn.cursor()
+    cursor.execute("SELECT nama_produk, stok, version FROM produk WHERE id = 1")
+    data = cursor.fetchone()
+    cursor.close()
+    conn.close()
+    print(f"✅ Hasil Dibaca dari [{target_slave}]: {data[0]} | Stok: {data[1]} | Data Version: v{data[2]}")
+
+# ==================== RUN SIMULASI ====================
+if __name__ == "__main__":
+    # 1. Jalankan pre-check pembuatan tabel
+    inisialisasi_tabel_di_semua_db()
+    
+    # 2. Jalankan skenario simulasi
+    simulasikan_update_dan_replikasi()
+    
+    # 3. Kirim read request dari client
+    consistency_aware_read(request_id=1)
